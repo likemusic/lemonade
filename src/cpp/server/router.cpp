@@ -1038,7 +1038,8 @@ void Router::load_model(const std::string& model_name,
                         bool allow_reload_on_option_change,
                         std::optional<bool> pinned,
                         LoadPurpose load_purpose,
-                        std::atomic<bool>* cancel_flag) {
+                        std::atomic<bool>* cancel_flag,
+                        LoadRetryPolicy retry_policy) {
     if (!is_router_collection_recipe(model_info.recipe) &&
         has_label(model_info.labels, "on-demand")) {
         throw ModelLoadRefusedException("On-demand models do not support persistent loading");
@@ -1074,6 +1075,7 @@ void Router::load_model(const std::string& model_name,
             << ", residency: "
             << residency_class_to_string(requested_residency_class) << ")" << std::endl;
 
+    int backend_attempts = 0;
     try {
         WrappedServer* existing_pre = find_server_by_model_name(canonical_model_name);
         bool final_pinned = false;
@@ -1316,6 +1318,7 @@ void Router::load_model(const std::string& model_name,
         new_server->set_load_cancel_flag(cancel_flag);
 
         try {
+            ++backend_attempts;
             new_server->load(canonical_model_name, model_info, effective_options, do_not_upgrade);
             load_success = true;
             auto load_end = std::chrono::steady_clock::now();
@@ -1325,16 +1328,13 @@ void Router::load_model(const std::string& model_name,
             error_message = e.what();
             load_success = false;
             unrecoverable_config = true;
-            LOG(ERROR, "Router") << "Backend load failed: " << error_message << std::endl;
         } catch (const std::invalid_argument& e) {
             error_message = e.what();
             load_success = false;
             unrecoverable_config = true;
-            LOG(ERROR, "Router") << "Backend load failed: " << error_message << std::endl;
         } catch (const std::exception& e) {
             error_message = e.what();
             load_success = false;
-            LOG(ERROR, "Router") << "Backend load failed: " << error_message << std::endl;
         }
 
         new_server->set_load_cancel_flag(nullptr);
@@ -1423,9 +1423,14 @@ void Router::load_model(const std::string& model_name,
                 throw std::runtime_error(error_message);
             }
 
+            if (retry_policy == LoadRetryPolicy::NoRetry) {
+                throw std::runtime_error(error_message);
+            }
+
             // Nuclear option: evict all models and retry
-            LOG(WARNING, "Router") << "Load failed with non-file-not-found error, "
-                      << "evicting all models and retrying..." << std::endl;
+            LOG(WARNING, "Router") << "Model " << canonical_model_name
+                      << " load attempt 1 failed: " << error_message
+                      << "; evicting all models and retrying" << std::endl;
 
             evict_all_servers();
 
@@ -1457,6 +1462,7 @@ void Router::load_model(const std::string& model_name,
             LOG(DEBUG, "Router") << "Retrying backend load..." << std::endl;
             try {
                 auto retry_start = std::chrono::steady_clock::now();
+                ++backend_attempts;
                 retry_server->load(canonical_model_name, model_info, effective_options, do_not_upgrade);
                 auto retry_end = std::chrono::steady_clock::now();
                 retry_server->set_load_duration_ms(std::chrono::duration_cast<std::chrono::milliseconds>(retry_end - retry_start).count());
@@ -1487,20 +1493,21 @@ void Router::load_model(const std::string& model_name,
                 is_loading_ = false;
                 load_cv_.notify_all();
 
-                LOG(DEBUG, "Router") << "Retry successful in " << retry_duration_ms << "ms!" << std::endl;
-            } catch (const std::exception& retry_error) {
+                LOG(WARNING, "Router") << "Model " << canonical_model_name
+                          << " loaded after retry in " << retry_duration_ms << " ms" << std::endl;
+            } catch (const std::exception&) {
                 retry_server->set_load_cancel_flag(nullptr);
                 lock.lock();
                 is_loading_ = false;
                 load_cv_.notify_all();
 
-                LOG(ERROR, "Router") << "Retry also failed: " << retry_error.what() << std::endl;
                 throw;
             }
         }
 
     } catch (const std::exception& e) {
-        LOG(ERROR, "Router") << "Failed to load model: " << e.what() << std::endl;
+        LOG(AixLog::Severity::error, "Router") << "Failed to load model " << canonical_model_name
+                  << " (backend attempts: " << backend_attempts << "): " << e.what() << std::endl;
 
         if (!lock.owns_lock()) {
             lock.lock();

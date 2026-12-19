@@ -924,6 +924,31 @@ int main() {
         Router router(&config, &model_manager, nullptr);
         router.set_cloud_registry(&cloud_registry);
         test_transient_load_failure_skips_global_retry_and_allows_later_load(router);
+
+        Router retry_router(&config, &model_manager, nullptr);
+        retry_router.set_cloud_registry(&cloud_registry);
+        auto* standard = RoutingHelperTestHook::add_server(
+            retry_router, make_standard("resident.standard"));
+        const auto resident = standard->instance_id();
+        ModelInfo failing = model_manager.get_model_info("transient.failure");
+        failing.cloud_provider.clear();
+        for (auto policy : {lemon::LoadRetryPolicy::NoRetry, lemon::LoadRetryPolicy::EvictAndRetry}) {
+            std::string error;
+            try {
+                retry_router.load_model("transient.failure", failing, RecipeOptions(), true, false,
+                                  std::nullopt, lemon::LoadPurpose::UserInference, nullptr, policy);
+            } catch (const std::runtime_error& failure) {
+                error = failure.what();
+            }
+            check("explicit load reports the backend failure",
+                  error.find("missing the 'cloud_provider' field") != std::string::npos);
+            const auto remaining = RoutingHelperTestHook::instance_id(retry_router, "resident.standard");
+            if (policy == lemon::LoadRetryPolicy::NoRetry) {
+                check("no-retry load preserves the resident model", resident != 0 && remaining == resident);
+            } else {
+                check("retry-enabled load evicts the resident model", remaining == 0);
+            }
+        }
     }
 
     {

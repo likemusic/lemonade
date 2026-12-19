@@ -66,6 +66,10 @@ const RouteArg kSaveOptions{"save_options", ArgIn::JsonBody, {{"type", "boolean"
                             "save options without loading, or to change one option without resending the rest, "
                             "use [`POST /v1/models/{id}/options`](openai.md#post-v1modelsidoptions). Defaults to "
                             "`false`."};
+const RouteArg kRetryOnFailure{"retry_on_failure", ArgIn::JsonBody, {{"type", "boolean"}}, false, Support::Available,
+                               "Defaults to `true`. If `false`, return the first backend load failure without "
+                               "evicting all models for a second attempt. Applies only to this request, not to "
+                               "normal eviction, downloads or inference. Not supported for collections when `false`."};
 const RouteArg kLlamacppBackend{"llamacpp_backend", ArgIn::JsonBody, {{"type", json::array({"string", "null"})}}, false, Support::Available,
                                 "`llamacpp`: the llama.cpp backend: `auto`, `vulkan`, `rocm`, `cuda`, `metal`, `cpu`, `nathanw`, `halobox`, "
                                 "or `system` for a `llama-server` already installed where supported."};
@@ -164,7 +168,7 @@ public:
         s.args = {
             kModelName, kPinned, kSaveOptions, model_options::kCtxSize, kLlamacppBackend,
             kLlamacppArgs, kWhispercppBackend, kWhispercppArgs, kSteps, kCfgScale, kWidth, kHeight,
-            kMergeArgs, kBackendSource, kParallelRequests
+            kMergeArgs, kBackendSource, kParallelRequests, kRetryOnFailure
         };
 
         RouteResponse response;
@@ -215,6 +219,11 @@ public:
             }
 
             auto info = model_manager.get_model_info(model_name);
+            const bool retry_on_failure = req.value(kRetryOnFailure, true);
+            if (!retry_on_failure && is_model_collection_recipe(info.recipe)) {
+                write_openai_error(res, kArgInvalid, "Collections do not support retry_on_failure=false.");
+                return;
+            }
             if (const auto parallel = request_json.find(lemon::parallel::kOption);
                 parallel != request_json.end() && !parallel->is_null() && *parallel != 0 &&
                 !lemon::parallel::recipe_supported(info.recipe)) {
@@ -312,7 +321,9 @@ public:
                 // reload only when the options differ.
                 ctx_.router->load_model(model_name, info, options, true,
                                         /*allow_reload_on_option_change=*/true,
-                                        pinned_opt);
+                                        pinned_opt, LoadPurpose::UserInference, nullptr,
+                                        retry_on_failure ? LoadRetryPolicy::EvictAndRetry
+                                                         : LoadRetryPolicy::NoRetry);
 
                 json response = {
                     {"status", "success"},
